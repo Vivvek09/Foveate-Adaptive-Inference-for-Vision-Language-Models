@@ -17,7 +17,7 @@ vision-language models (VLMs), built for and measured on Kaggle's 2x T4 GPUs.**
 - **Measured honestly.** Thresholds fit on one half and scored on the other, paired bootstrap
   CIs, a non-deployable oracle ceiling, and fog/night/blur shift tests with a drift detector.
 
-**Stack:** PyTorch · vLLM · Qwen2.5-VL (3B fp16, 7B-AWQ) · FastAPI · CUDA events · pytest (42 tests in CI)
+**Stack:** PyTorch · vLLM · Qwen2.5-VL (3B fp16, 7B-AWQ) · FastAPI · Triton · CUDA events · pytest (54 tests in CI)
 
 **Contents:** [At a glance](#at-a-glance) · [The idea](#the-idea) · [Results](#results) · [Research plan](docs/RESEARCH.md) · [Quick start](#quick-start) ·
 [Pipeline](#the-pipeline) · [Modes](#three-modes) · [Kaggle T4 notes](#kaggle-t4-x2-notes) ·
@@ -271,9 +271,10 @@ writes and what a healthy run looks like.
 | vLLM offline engine with real Qwen2.5-VL-3B and 7B-AWQ, T4 fp16 numerics | `foveate smoke` and the MVBench run on Kaggle 2x T4 | ✅ GPU (Oct 2026) |
 | Grid → replay → shift → report | stand-in model in tests; MVBench run on GPU | ✅ CPU and GPU |
 | Gateway cascade, routing check, load generator against real `vllm serve` | fake OpenAI-compatible server in tests; 6 load runs × 200 requests on GPU | ✅ CPU and GPU |
+| GPU kernels: Triton pruning kernels, pruned prefill, batched vision attention, breakdown + roofline ([docs/KERNELS.md](docs/KERNELS.md)) | Triton interpreter + tiny random Qwen2.5-VL in tests | ✅ CPU, ⏳ GPU run pending |
 | All of MVBench (beyond the 30% subset), LingoQA, other GPUs or model families | — | ❌ not run |
 
-`pytest -q` runs 42 tests in CI on Python 3.11 and 3.12. Rows produced by the test stand-in
+`pytest -q` runs 54 tests in CI on Python 3.11 and 3.12. Rows produced by the test stand-in
 model are marked MOCKED, and the smoke checker rejects mocked timings.
 
 ## Repository layout
@@ -288,15 +289,20 @@ src/foveate/
   drift.py    Stage 4   serve/    Stage 5 gateway + Poisson load generator (SLO attainment, goodput)
   router.py            probe-then-route, temperature scaling, split robustness (replayed on CPU)
   smoke.py             `foveate smoke` end-to-end checker      report.py  figures + REPORT.md
+  breakdown.py         prefill GPU time per component, attention-backend sweep, T4 roofline
+  kernels/             Triton temporal-redundancy scorer + row gather (reference.py is the spec)
+  prune.py, prune_eval.py   visual-token pruning before prefill; latency bench + MVBench eval
+  vision_attn.py       batched window attention for the vision encoder (no FlashAttention-2)
   configs/default.yaml models, grids, smoke settings, ladder, shift and profile settings
 docs/
   architecture.svg     pipeline diagram
   MODES.md             files and healthy-run checks per mode
+  KERNELS.md           GPU kernels: what is measured, how the Triton kernels are tiled
   RESEARCH.md          research questions, methods, protocol, open experiments, references
   results/             summary numbers from the October 2026 GPU run
   figures/             README figures (drawn by tools/make_readme_figures.py)
 scripts/               GPU setup, run-all, serve-and-load, serving check
-notebooks/             self-contained Kaggle notebook (built by tools/build_notebook.py)
+notebooks/             self-contained Kaggle notebooks: the study, and the GPU kernels (tools/build_notebook.py)
 tools/                 notebook builder, README figure script
 tests/                 CPU tests (tiny random Qwen2.5-VL, fake model, fake vLLM server)
 ```
