@@ -311,6 +311,181 @@ def cmd_report(args, cfg):
     print(build_report(C.results_root()))
 
 
+# -- GPU kernels: profiling breakdown and visual-token pruning ----------------------
+
+DEFAULT_VARIANTS = ["none", "temporal@0.75", "temporal@0.5", "temporal@0.25",
+                    "random@0.5", "random@0.25", "temporal-thr@0.95", "temporal-thr@0.9"]
+
+
+def _kernels_dir() -> Path:
+    d = C.results_root() / "kernels"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _pruned(args, cfg):
+    from .backends.hf_backend import HFBackend
+    from .prune import PrunedPrefill
+    from .utils import resolve_dtype
+
+    b = HFBackend(C.model_id(cfg, args.model), dtype=resolve_dtype(args.dtype),
+                  attn_implementation=args.attn)
+    if getattr(args, "vision_attn", "loop") == "batched":
+        from . import vision_attn
+
+        log.info("batched vision window attention on %d blocks", vision_attn.enable(b.model))
+    return PrunedPrefill(b, impl=args.impl)
+
+
+def _one_sample(args):
+    from .data import load_samples
+
+    return load_samples(args.source, "full", tasks=getattr(args, "tasks", None), limit=1)[0]
+
+
+def cmd_gpu_check(args, cfg):
+    from .breakdown import gpu_check
+
+    rep = gpu_check()
+    (_kernels_dir() / "gpu_check.json").write_text(json.dumps(rep, indent=1))
+    print(json.dumps(rep, indent=1))
+
+
+def cmd_breakdown(args, cfg):
+    from .breakdown import (
+        attention_sweep,
+        dims_from_config,
+        layer_breakdown,
+        measured_for_roofline,
+        profiler_table,
+        roofline,
+    )
+    from .data.frames import FrameStore
+    from .tokens import gpu_spec
+    from .utils import gpu_name
+
+    pp = _pruned(args, cfg)
+    s = _one_sample(args)
+    fb = FrameStore(None).load(s, args.frames, args.res, with_stats=False)
+    tag = f"{args.model}_{args.frames}x{args.res}" + ("_batchedvit" if args.vision_attn == "batched" else "")
+    out = {"model": pp.b.model_id, "frames": args.frames, "res": args.res, "gpu": gpu_name(),
+           "vision_attn": args.vision_attn,
+           "env": capture_env()}
+    layer = layer_breakdown(pp, s, fb, warmup=args.warmup, repeats=args.repeats, nvtx=args.nvtx)
+    out["layer_breakdown"] = layer
+    spec = gpu_spec(out["gpu"]) or {}
+    peak, bw = args.peak_tflops or spec.get("tflops"), args.mem_bw or spec.get("mem_bw")
+    t, h, w = (int(v) for v in pp.b.build_inputs(s, fb)["video_grid_thw"][0])
+    out["roofline"] = roofline(dims_from_config(pp.model.config), int(layer["llm_tokens"]),
+                               (t, h, w), peak, bw, measured_for_roofline(layer))
+    out["roofline_gpu"] = {"peak_tflops": peak, "mem_bw_gbs": bw}
+    if args.attn_modes:
+        out["attention_sweep"] = attention_sweep(pp, s, fb, modes=args.attn_modes,
+                                                 warmup=args.warmup, repeats=args.repeats)
+    if args.vision_attn == "loop":
+        from . import vision_attn
+
+        out["vision_attn_compare"] = vision_attn.compare(pp, s, fb, warmup=args.warmup,
+                                                         repeats=args.repeats)
+    if args.profiler:
+        out["profiler_top"] = profiler_table(pp, s, fb, trace_path=_kernels_dir() / f"trace_{tag}.json")
+    path = _kernels_dir() / f"breakdown_{tag}.json"
+    path.write_text(json.dumps(out, indent=1, default=str))
+    for r in out["roofline"]:
+        log.info("%-44s %8.1f GFLOP  AI %7.1f  %-7s floor %7.1f ms  measured %s", r["component"],
+                 r["gflop"], r["intensity"], r.get("bound", "?"), r.get("floor_ms", float("nan")),
+                 f"{r['measured_ms']:.1f} ms" if "measured_ms" in r else "-")
+    log.info("wrote %s", path)
+
+
+def _variants(specs):
+    from .prune import Variant
+
+    return [Variant.parse(v) for v in specs]
+
+
+def cmd_prune_bench(args, cfg):
+    from .data.frames import FrameStore
+    from .prune_eval import kernel_microbench, run_prune_bench
+
+    out = {"env": capture_env(), "frames": args.frames, "res": args.res,
+           "vision_attn": args.vision_attn}
+    if not args.micro_only:
+        pp = _pruned(args, cfg)
+        s = _one_sample(args)
+        out["model"] = pp.b.model_id
+        out["impl"] = pp.impl
+        out["prefill"] = run_prune_bench(pp, s, FrameStore(None), args.frames, args.res,
+                                         _variants(args.variants), warmup=args.warmup,
+                                         repeats=args.repeats)
+        hidden = pp.model.config.get_text_config().hidden_size
+        del pp
+        _free_gpu()
+    else:
+        hidden = 2048
+    if args.micro or args.micro_only:
+        out["microbench"] = kernel_microbench(n=args.micro_tokens, d=hidden, hw=args.micro_hw,
+                                              device="cuda" if _has_cuda() else "cpu")
+        for r in out["microbench"]:
+            log.info("%-20s %s", r["impl"], f"{r['median_ms']:.3f} ms, {r['gbytes_per_s']:.0f} GB/s"
+                     if "median_ms" in r else r.get("error"))
+    suffix = "_batchedvit" if args.vision_attn == "batched" else ""
+    path = _kernels_dir() / f"prune_bench_{args.model}_{args.frames}x{args.res}{suffix}.json"
+    path.write_text(json.dumps(out, indent=1, default=str))
+    log.info("wrote %s", path)
+
+
+def _has_cuda() -> bool:
+    try:
+        import torch
+
+        return torch.cuda.is_available()
+    except ImportError:
+        return False
+
+
+def cmd_prune_eval(args, cfg):
+    from .prune_eval import parse_configs, run_prune_eval, summarize_prune
+
+    base = _kernels_dir() / f"prune_eval_{args.model}_{args.dataset}_{args.subset}"
+    if args.gpus > 1 and args.shard is None:
+        _spawn_shards(args, args.gpus)
+    else:
+        from .data import shard
+        from .data.frames import FrameStore
+
+        pp = _pruned(args, cfg)
+        samples = shard(_samples(args, cfg), args.shard or 0, args.num_shards)
+        configs = parse_configs(args.configs)
+        baselines = parse_configs(args.baselines)
+        frames = sorted({n for n, _ in configs + baselines})
+        store = FrameStore(C.cache_root() / "frames", frame_counts=frames,
+                           store_res=max(r for _, r in configs + baselines))
+        out = base.parent / f"{base.name}.shard{args.shard or 0}.jsonl"
+        n = run_prune_eval(pp, samples, store, configs, _variants(args.variants), baselines, out,
+                           extra={"impl": pp.impl, "model": args.model})
+        log.info("wrote %d rows to %s", n, out)
+        if args.shard is not None and args.num_shards > 1:
+            return
+    from .utils import read_jsonl
+
+    rows = [r for f in sorted(base.parent.glob(f"{base.name}.shard*.jsonl")) for r in read_jsonl(f)]
+    summ = summarize_prune(rows)
+    base.with_suffix(".summary.json").write_text(json.dumps(summ, indent=1))
+    for r in summ:
+        log.info("%-8s %-18s n=%4d acc %.3f [%.3f, %.3f]  diff %+.3f [%+.3f, %+.3f]  tokens %6.0f  "
+                 "prefill %.0f ms", r["config"], r["variant"], r["n"], r["accuracy"], r["acc_lo"],
+                 r["acc_hi"], r.get("acc_diff", float("nan")), r.get("acc_diff_lo", float("nan")),
+                 r.get("acc_diff_hi", float("nan")), r["video_tokens"], r["prefill_ms"])
+    log.info("wrote %s", base.with_suffix(".summary.json"))
+
+
+def cmd_kernels_report(args, cfg):
+    from .kernels_report import build_kernels_report
+
+    print(build_kernels_report(C.results_root()))
+
+
 # -- parser ------------------------------------------------------------------
 
 
@@ -418,6 +593,60 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--warmup", type=int, default=5, help="untimed sequential warm-up requests")
     p.add_argument("--tag", default=None)
 
+    def kernel_args(p, frames=16, res=672):
+        p.add_argument("--model", default="3b")
+        p.add_argument("--source", default="synthetic", choices=["synthetic", "mvbench", "lingoqa"],
+                       help="question used for timing (compute does not depend on pixel content)")
+        p.add_argument("--frames", type=int, default=frames)
+        p.add_argument("--res", type=int, default=res)
+        p.add_argument("--dtype", default="auto", help="auto = float16 on T4")
+        p.add_argument("--attn", default="sdpa")
+        p.add_argument("--impl", default="auto", choices=["auto", "torch", "triton"],
+                       help="pruning kernels: auto = Triton on CUDA")
+        p.add_argument("--warmup", type=int, default=1)
+        p.add_argument("--repeats", type=int, default=3)
+        p.add_argument("--vision-attn", default="loop", choices=["loop", "batched"],
+                       help="vision window attention: stock per-window loop, or one batched call")
+
+    sub.add_parser("gpu-check", help="kernels: profilers, Triton codegen and SDPA kernels on this GPU")
+
+    p = sub.add_parser("breakdown", help="kernels: prefill GPU time per component + T4 roofline")
+    kernel_args(p)
+    p.add_argument("--attn-modes", nargs="*", default=None,
+                   help="also time these, e.g. sdpa sdpa:math sdpa:efficient sdpa:flash eager")
+    p.add_argument("--profiler", action="store_true", help="torch.profiler kernel table + trace")
+    p.add_argument("--nvtx", action="store_true", help="NVTX ranges for nsys")
+    p.add_argument("--peak-tflops", type=float)
+    p.add_argument("--mem-bw", type=float)
+
+    p = sub.add_parser("prune-bench", help="kernels: prefill latency per pruning variant")
+    kernel_args(p)
+    p.set_defaults(warmup=2, repeats=5)
+    p.add_argument("--variants", nargs="+", default=DEFAULT_VARIANTS)
+    p.add_argument("--micro", action="store_true", help="also time the pruning step alone")
+    p.add_argument("--micro-only", action="store_true", help="only the pruning-step microbenchmark")
+    p.add_argument("--micro-tokens", type=int, default=4464)
+    p.add_argument("--micro-hw", type=int, default=558)
+
+    p = sub.add_parser("prune-eval", help="kernels: accuracy per pruning variant vs equal-token "
+                                          "baselines (one vision encode per question)")
+    p.add_argument("--dataset", default="mvbench", choices=["mvbench", "lingoqa", "synthetic"])
+    _subset_args(p)
+    p.add_argument("--model", default="3b")
+    p.add_argument("--configs", nargs="+", default=["16x672"])
+    p.add_argument("--variants", nargs="+", default=DEFAULT_VARIANTS)
+    p.add_argument("--baselines", nargs="*", default=["8x672", "4x672", "16x448", "16x336"],
+                   help="unpruned runs at fewer frames / lower resolution (equal-token baselines)")
+    p.add_argument("--dtype", default="auto")
+    p.add_argument("--attn", default="sdpa")
+    p.add_argument("--impl", default="auto", choices=["auto", "torch", "triton"])
+    p.add_argument("--vision-attn", default="loop", choices=["loop", "batched"])
+    p.add_argument("--gpus", type=int, default=1)
+    p.add_argument("--shard", type=int, default=None)
+    p.add_argument("--num-shards", type=int, default=1)
+
+    sub.add_parser("kernels-report", help="kernels: results/kernels/KERNELS_RESULTS.md + figures")
+
     sub.add_parser("report", help="figures + results/REPORT.md")
     return ap
 
@@ -426,7 +655,9 @@ COMMANDS = {
     "env": cmd_env, "download": cmd_download, "smoke": lambda a, c: __import__(
         "foveate.smoke", fromlist=["cmd_smoke"]).cmd_smoke(a, c), "profile": cmd_profile, "grid": cmd_grid,
     "shift": cmd_shift, "judge": cmd_judge, "replay": cmd_replay, "serve": cmd_serve,
-    "loadtest": cmd_loadtest, "report": cmd_report,
+    "loadtest": cmd_loadtest, "report": cmd_report, "gpu-check": cmd_gpu_check,
+    "breakdown": cmd_breakdown, "prune-bench": cmd_prune_bench, "prune-eval": cmd_prune_eval,
+    "kernels-report": cmd_kernels_report,
 }
 
 

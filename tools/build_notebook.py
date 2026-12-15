@@ -1,8 +1,10 @@
-"""Build notebooks/foveate_kaggle.ipynb: one self-contained notebook that runs everything.
+"""Build the self-contained Kaggle notebooks.
 
-The notebook embeds the package source (so it works without cloning the repo),
-installs it, and runs every stage with a single MODE switch. Rebuild it after
-changing the code:  python tools/build_notebook.py
+notebooks/foveate_kaggle.ipynb runs every stage of the study with a single MODE switch;
+notebooks/foveate_kernels_kaggle.ipynb runs the GPU-kernel work (prefill breakdown,
+roofline, Nsight capture, visual-token pruning). Both embed the package source (so they
+work without cloning the repo). Rebuild after changing the code:
+    python tools/build_notebook.py
 """
 
 from __future__ import annotations
@@ -220,6 +222,168 @@ shutil.make_archive("/kaggle/working/foveate_results", "zip", R) if os.path.isdi
 print("download foveate_results.zip from the Output tab; copy results/ into your GitHub repo")
 """),
     ]
+    return _notebook(cells)
+
+
+def write_files_cell(files: dict[str, str]) -> dict:
+    return code("FILES = " + json.dumps(files, indent=0, ensure_ascii=False) + """
+
+for rel, text in FILES.items():
+    path = os.path.join(WORK, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+os.chdir(WORK)
+print(f"wrote {len(FILES)} files to {WORK}")
+""")
+
+
+def build_kernels() -> dict:
+    files = embedded_files()
+    cells = [
+        md("""
+# Foveate GPU kernels: prefill breakdown, T4 roofline and visual-token pruning
+
+**Before you run:** *Settings → Accelerator → GPU T4 x2* and *Settings → Internet → On*, then
+*Run All*. Everything lands in `/kaggle/working/foveate_results/kernels` and is zipped at the end.
+See `docs/KERNELS.md` for what each step measures and how the Triton kernels are tiled.
+
+| Step | Command | Output |
+|---|---|---|
+| 1 Check | `gpu-check` | nsys / ncu present? Triton `tl.dot` fp16 on sm75? which SDPA kernels run? |
+| 2 Breakdown | `breakdown` | GPU ms for vision attn/MLP and LLM attn/MLP, attention-backend sweep, roofline, torch.profiler trace, vision window attention loop vs batched |
+| 3 Nsight | `nsys profile ... foveate breakdown --nvtx` | `.nsys-rep` timeline + kernel summary (if nsys can be installed) |
+| 4 Pruning latency | `prune-bench --micro` | prefill ms per pruning variant; the pruning step alone, eager vs torch.compile vs Triton; repeated with batched vision attention |
+| 5 Pruning accuracy | `prune-eval` | MVBench accuracy per variant vs the full input and vs fewer frames / lower resolution |
+| 6 Report | `kernels-report` | `KERNELS_RESULTS.md` + figures |
+
+Transformers backend only (vLLM does not let us cut tokens between its vision encoder and
+its prefill without forking its model code). Every number in the report comes from this run.
+"""),
+        code("""
+# ---- settings -------------------------------------------------------------
+MODEL = "3b"
+FRAMES, RES = 16, 672            # 4,464 visual tokens: the setting where prefill turned superlinear
+BREAKDOWN_EXTRA = ["8x672", "16x448", "4x672"]   # smaller settings for the scaling picture
+RUN_NSYS = True
+RUN_EVAL = True
+EVAL_LIMIT = 200                 # MVBench questions (fixed-seed, stratified by task)
+TASKS = "lite"                   # skips the 11 GB perception zip
+GPUS = None                      # None = all visible GPUs
+
+import os, subprocess, shutil, json, glob
+WORK = "/kaggle/working/foveate" if os.path.isdir("/kaggle") else os.path.abspath("foveate")
+R = "/kaggle/working/foveate_results" if os.path.isdir("/kaggle") else os.path.abspath("foveate_results")
+os.environ["FOVEATE_RESULTS"] = R
+os.environ["FOVEATE_DATA"] = "/tmp/foveate_data"
+os.environ["FOVEATE_CACHE"] = "/tmp/foveate_data/frame_cache"
+os.makedirs(os.environ["FOVEATE_DATA"], exist_ok=True)
+if GPUS is None:
+    GPUS = max(1, len(subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout.strip().splitlines()))
+K = f"{R}/kernels"
+os.makedirs(K, exist_ok=True)
+print(f"GPUS={GPUS} results in {K}")
+"""),
+        md("## 0 · Write the package and install it (no vLLM needed here)"),
+        write_files_cell(files),
+        code("""
+!pip install -q -e ".[data,hf]"
+!foveate env
+from huggingface_hub import snapshot_download
+snapshot_download("Qwen/Qwen2.5-VL-3B-Instruct")
+print("weights cached")
+"""),
+        md("## 1 · What can this GPU run?"),
+        code("""
+!foveate gpu-check
+"""),
+        md("""
+## 2 · Where does prefill GPU time go?
+
+Forward hooks around every vision block and every LLM layer record CUDA events (GPU time)
+and CPU timestamps (time spent issuing work). The roofline compares each component's
+measured time with its analytic floor on a T4 (65 TFLOP/s fp16, 320 GB/s). The attention
+sweep reruns the same prefill with eager attention and with each SDPA kernel PyTorch has.
+"""),
+        code("""
+!foveate breakdown --model {MODEL} --frames {FRAMES} --res {RES} --repeats 3 --profiler --attn-modes sdpa sdpa:math sdpa:efficient sdpa:flash eager
+for spec in BREAKDOWN_EXTRA:
+    n, r = spec.split("x")
+    !foveate breakdown --model {MODEL} --frames {n} --res {r} --repeats 3
+"""),
+        md("""
+## 3 · Nsight Systems timeline
+
+Kaggle images do not always ship `nsys`. This cell looks for it, tries NVIDIA's apt package,
+and otherwise skips (the torch.profiler trace from step 2, `trace_*.json`, opens in
+[Perfetto](https://ui.perfetto.dev) instead). NVTX ranges label vision / LLM / attention / MLP.
+"""),
+        code("""
+def find_nsys():
+    for c in [shutil.which("nsys")] + sorted(glob.glob("/usr/local/cuda*/bin/nsys")) + sorted(glob.glob("/opt/nvidia/nsight-systems/*/bin/nsys")):
+        if c and os.path.exists(c):
+            return c
+    return None
+
+NSYS = find_nsys()
+if RUN_NSYS and NSYS is None:
+    cmds = ["apt-get update -qq", "apt-get install -y -qq nsight-systems-cli || apt-get install -y -qq "
+            "$(apt-cache search --names-only '^nsight-systems-[0-9]' | awk '{print $1}' | sort | tail -1)"]
+    for c in cmds:
+        subprocess.run(c, shell=True)
+    NSYS = find_nsys() or shutil.which("nsys")
+print("nsys:", NSYS)
+if RUN_NSYS and NSYS:
+    out = f"{K}/nsys_{MODEL}_{FRAMES}x{RES}"
+    subprocess.run([NSYS, "profile", "-t", "cuda,nvtx", "--force-overwrite", "true", "-o", out,
+                    "foveate", "breakdown", "--model", MODEL, "--frames", str(FRAMES), "--res", str(RES),
+                    "--warmup", "1", "--repeats", "1", "--nvtx"])
+    for rep in ["cuda_gpu_kern_sum", "nvtx_sum"]:
+        r = subprocess.run([NSYS, "stats", "--report", rep, "--format", "csv", "--output", f"{out}_{rep}", out + ".nsys-rep"],
+                           capture_output=True, text=True)
+        print(rep, "->", f"{out}_{rep}.csv" if r.returncode == 0 else r.stderr[-500:])
+"""),
+        md("""
+## 4 · Pruning latency
+
+The Qwen2.5-VL token grid is (time, height, width). The temporal scorer compares each visual
+token with the token at the same spatial cell one time step earlier (cosine distance, one
+fused Triton pass) and keeps the most-changed tokens; text tokens and the first time step
+are always kept, and kept tokens keep their original 3D position ids. `random@k` is the
+control. The microbenchmark times only the pruning step.
+"""),
+        code("""
+!foveate prune-bench --model {MODEL} --frames {FRAMES} --res {RES} --micro
+# Same, with the vision encoder's window attention batched into one call per block.
+!foveate prune-bench --model {MODEL} --frames {FRAMES} --res {RES} --vision-attn batched
+"""),
+        md("""
+## 5 · Pruning accuracy on MVBench
+
+One vision encode per question, shared by every pruning variant. The equal-token baselines
+run the unpruned model on fewer frames or lower resolution: pruning only earns its place if
+it beats those at the same token count. Sharded over both GPUs; resumable if the session dies.
+"""),
+        code("""
+if RUN_EVAL:
+    !foveate download mvbench --tasks {TASKS}
+    !foveate prune-eval --dataset mvbench --pilot --tasks {TASKS} --limit {EVAL_LIMIT} --model {MODEL} --gpus {GPUS}
+"""),
+        md("## 6 · Report"),
+        code("""
+!foveate kernels-report > /dev/null
+from IPython.display import Image, Markdown, display
+display(Markdown(open(f"{K}/KERNELS_RESULTS.md").read().split("![")[0][:30000]))
+for f in sorted(glob.glob(f"{K}/figures/*.png")):
+    print(os.path.basename(f)); display(Image(filename=f, width=720))
+shutil.make_archive("/kaggle/working/foveate_kernels_results", "zip", K) if os.path.isdir("/kaggle") else None
+print("download foveate_kernels_results.zip from the Output tab")
+"""),
+    ]
+    return _notebook(cells)
+
+
+def _notebook(cells: list[dict]) -> dict:
     return {
         "cells": cells,
         "metadata": {
@@ -233,7 +397,8 @@ print("download foveate_results.zip from the Output tab; copy results/ into your
 
 
 if __name__ == "__main__":
-    out = ROOT / "notebooks" / "foveate_kaggle.ipynb"
-    out.parent.mkdir(exist_ok=True)
-    out.write_text(json.dumps(build(), indent=1))
-    print(f"wrote {out} ({out.stat().st_size / 1024:.0f} KB)")
+    for name, nb in [("foveate_kaggle.ipynb", build()), ("foveate_kernels_kaggle.ipynb", build_kernels())]:
+        out = ROOT / "notebooks" / name
+        out.parent.mkdir(exist_ok=True)
+        out.write_text(json.dumps(nb, indent=1))
+        print(f"wrote {out} ({out.stat().st_size / 1024:.0f} KB)")
