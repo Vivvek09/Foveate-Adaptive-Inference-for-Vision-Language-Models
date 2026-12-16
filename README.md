@@ -161,12 +161,13 @@ related work and the open experiments are in [docs/RESEARCH.md](docs/RESEARCH.md
 Kaggle T4, Qwen2.5-VL-3B fp16, measured with Nsight Systems and CUDA-event hooks (details in
 [docs/KERNELS.md](docs/KERNELS.md)).
 
-- **LLM attention takes 56% of GPU time** at 4,464 visual tokens (5.6 s of 10.0 s) and reaches
-  1.7% of fp16 peak. Nsight shows fp32 `sgemm` and fp32 softmax kernels. Grouped-query
-  attention pushes SDPA onto its math fallback on a T4. The fix is `--llm-attn repeat-kv`, and
-  its timing is pending.
-- **Pruning half the visual tokens before prefill cuts prefill 67%** (6.6 s to 2.2 s), and a
-  quarter cuts it 88%. The fused Triton scorer runs 12x faster than eager PyTorch at 81% of
+- **LLM attention took 56% of GPU time** at 4,464 visual tokens and reached 1.7% of fp16
+  peak. Nsight showed fp32 `sgemm` and fp32 softmax kernels: grouped-query attention pushes
+  SDPA onto its math fallback on a T4, because the fused kernel rejects `enable_gqa`. Repeating
+  K/V first (`--llm-attn repeat-kv`) restores the fused fp16 kernel and makes **prefill 2.7x
+  faster** (5.0 s to 1.8 s) with identical MVBench answers.
+- **Pruning half the visual tokens before prefill cuts prefill 67%** on the stock path and
+  59% on the fixed one. Fix plus pruning is 6.7x faster than stock (5.0 s to 0.75 s). The fused Triton scorer runs 12x faster than eager PyTorch at 81% of
   T4 memory bandwidth, so the pruning step costs under 1 ms.
 - **On 200 MVBench questions, accuracy is flat** from 1,856 down to 464 visual tokens.
   Temporal pruning, random pruning and fewer frames are indistinguishable at equal budgets, so

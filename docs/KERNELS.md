@@ -176,8 +176,7 @@ Nsight Systems shows why. LLM attention runs on `volta_sgemm_128x64_tn/nn` (fp32
 tensor cores), an fp32 softmax (`cunn_SoftMaxForward<float>`) and fp32 elementwise adds. That
 is PyTorch's math SDPA fallback, which writes the full L x L score matrix in fp32. Its share
 grows with L², which is the superlinear prefill seen in the main profile. The fix
-(`--llm-attn repeat-kv`, `src/foveate/llm_attn.py`) is in the follow-up notebook, and its
-timing is pending.
+(`--llm-attn repeat-kv`, `src/foveate/llm_attn.py`) is measured in the next section.
 
 **2. Batching the vision encoder's window attention did not help.** It measured 0.95x to 1.04x
 across 4 to 16 frames, with output identical to the loop. The stock path does launch about
@@ -220,6 +219,34 @@ budgets. The prefill saving is real, but it comes from a shorter sequence, not f
 better tokens. A benchmark whose answers depend on fine temporal detail would be needed to
 separate the methods.
 
+## Results: the fused-attention fix (Kaggle, Dec 16 2026)
+
+The follow-up notebook ran the stock path and the fix in the same session. Files are in
+[results/kernels_2026-12-16](results/kernels_2026-12-16/).
+
+**The root cause is confirmed.** `gpu-check` on the T4 shows that SDPA's memory-efficient
+kernel rejects `enable_gqa=True` ("No available kernel"), so only the math path accepts it.
+On one attention call at 2,048 tokens (16 query heads, 2 KV heads), the GQA call took
+25.5 ms and the same call with K/V repeated took 1.8 ms, which is 14x.
+
+**Prefill is 2.7x faster at 4,464 visual tokens, with the same answers.**
+
+| | Stock (`enable_gqa`) | `--llm-attn repeat-kv` |
+|---|---|---|
+| LLM prefill, ms | 4,985 (median of 3) | 1,833 (median of 5, prune-bench) |
+| LLM attention, GPU ms | 4,049 | 598 (one pass) |
+| LLM attention, % of fp16 peak | 2.3% | 15.7% |
+| Attention kernels (Nsight) | fp32 `volta_sgemm` + fp32 softmax | fp16 `fmha_cutlassF_..._sm75` (memory-efficient) |
+| MVBench accuracy, 200 questions | 64.5% | 64.5% (every variant unchanged) |
+
+With the fix, LLM attention drops from 57% to 15% of vision + prefill GPU time, and the
+vision encoder (2.2 to 2.3 s) becomes the largest cost.
+
+**Fix and pruning stack.** With the fix, prefill at 4,464 tokens is 1,833 ms unpruned, 745 ms
+with temporal@0.5 (59% less) and 391 ms with temporal@0.25. Against the stock unpruned
+prefill (4,985 ms), the fix plus keeping half the tokens is 6.7x faster. Pruning saves less
+in relative terms once attention is fused, because attention no longer grows as fast with L.
+
 ## Commands
 
 ```bash
@@ -238,5 +265,6 @@ foveate kernels-report                               # results/kernels/KERNELS_R
   against the stock loop, the breakdown, the roofline and the report.
 * Measured on a T4 (Dec 15 2026): the breakdown, the nsys capture, pruning latency, the
   kernel microbenchmark, batched vision attention, and MVBench accuracy under pruning.
-* Not yet measured: the `--llm-attn repeat-kv` fix (follow-up notebook), and the attention
-  sweep at 16 x 672 (skipped in the first run).
+* Measured on a T4 (Dec 16 2026): the `--llm-attn repeat-kv` fix, stock against fixed in
+  one session.
+* Not yet measured: the attention sweep at 16 x 672 (skipped in both runs).
