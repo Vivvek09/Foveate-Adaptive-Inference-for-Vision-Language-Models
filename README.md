@@ -17,7 +17,7 @@ vision-language models (VLMs), built for and measured on Kaggle's 2x T4 GPUs.**
 - **Measured honestly.** Thresholds fit on one half and scored on the other, paired bootstrap
   CIs, a non-deployable oracle ceiling, and fog/night/blur shift tests with a drift detector.
 
-**Stack:** PyTorch · vLLM · Qwen2.5-VL (3B fp16, 7B-AWQ) · FastAPI · Triton · CUDA events · pytest (54 tests in CI)
+**Stack:** PyTorch · vLLM · Qwen2.5-VL (3B fp16, 7B-AWQ) · FastAPI · Triton · CUDA events · pytest (55 tests in CI)
 
 **Contents:** [At a glance](#at-a-glance) · [The idea](#the-idea) · [Results](#results) · [Research plan](docs/RESEARCH.md) · [Quick start](#quick-start) ·
 [Pipeline](#the-pipeline) · [Modes](#three-modes) · [Kaggle T4 notes](#kaggle-t4-x2-notes) ·
@@ -156,6 +156,22 @@ code address that. They are unit-tested on CPU; **their GPU numbers are not prod
 The first three replay the cached grid, so they need no GPU. Research questions, protocol,
 related work and the open experiments are in [docs/RESEARCH.md](docs/RESEARCH.md).
 
+### 7. GPU kernels: where prefill time goes, and token pruning
+
+Kaggle T4, Qwen2.5-VL-3B fp16, measured with Nsight Systems and CUDA-event hooks (details in
+[docs/KERNELS.md](docs/KERNELS.md)).
+
+- **LLM attention takes 56% of GPU time** at 4,464 visual tokens (5.6 s of 10.0 s) and reaches
+  1.7% of fp16 peak. Nsight shows fp32 `sgemm` and fp32 softmax kernels. Grouped-query
+  attention pushes SDPA onto its math fallback on a T4. The fix is `--llm-attn repeat-kv`, and
+  its timing is pending.
+- **Pruning half the visual tokens before prefill cuts prefill 67%** (6.6 s to 2.2 s), and a
+  quarter cuts it 88%. The fused Triton scorer runs 12x faster than eager PyTorch at 81% of
+  T4 memory bandwidth, so the pruning step costs under 1 ms.
+- **On 200 MVBench questions, accuracy is flat** from 1,856 down to 464 visual tokens.
+  Temporal pruning, random pruning and fewer frames are indistinguishable at equal budgets, so
+  the saving comes from shorter sequences, not from choosing better tokens.
+
 ## Quick start
 
 On any CUDA machine (on Kaggle, use the notebook in the next section):
@@ -271,10 +287,10 @@ writes and what a healthy run looks like.
 | vLLM offline engine with real Qwen2.5-VL-3B and 7B-AWQ, T4 fp16 numerics | `foveate smoke` and the MVBench run on Kaggle 2x T4 | ✅ GPU (Oct 2026) |
 | Grid → replay → shift → report | stand-in model in tests; MVBench run on GPU | ✅ CPU and GPU |
 | Gateway cascade, routing check, load generator against real `vllm serve` | fake OpenAI-compatible server in tests; 6 load runs × 200 requests on GPU | ✅ CPU and GPU |
-| GPU kernels: Triton pruning kernels, pruned prefill, batched vision attention, breakdown + roofline ([docs/KERNELS.md](docs/KERNELS.md)) | Triton interpreter + tiny random Qwen2.5-VL in tests | ✅ CPU, ⏳ GPU run pending |
+| GPU kernels: Triton pruning kernels, pruned prefill, batched vision attention, breakdown + roofline ([docs/KERNELS.md](docs/KERNELS.md)) | Triton interpreter + tiny random Qwen2.5-VL in tests; Kaggle T4 run with Nsight Systems | ✅ CPU and GPU (Dec 2026) |
 | All of MVBench (beyond the 30% subset), LingoQA, other GPUs or model families | — | ❌ not run |
 
-`pytest -q` runs 54 tests in CI on Python 3.11 and 3.12. Rows produced by the test stand-in
+`pytest -q` runs 55 tests in CI on Python 3.11 and 3.12. Rows produced by the test stand-in
 model are marked MOCKED, and the smoke checker rejects mocked timings.
 
 ## Repository layout

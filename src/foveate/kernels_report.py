@@ -26,8 +26,9 @@ def _f(x, nd=1, pct=False):
 
 def breakdown_md(b: dict) -> list[str]:
     L = b["layer_breakdown"]
+    attn = f", LLM attention: {b['llm_attn']}" if b.get("llm_attn", "gqa") != "gqa" else ""
     out = [f"### Prefill breakdown: {b['model']}, {b['frames']} frames x {b['res']} px "
-           f"({int(L['video_tokens'])} visual tokens) on {b.get('gpu')}", "",
+           f"({int(L['video_tokens'])} visual tokens) on {b.get('gpu')}{attn}", "",
            "| Component | GPU ms | CPU ms (issue time) | calls | share of vision+prefill |",
            "|---|---|---|---|---|"]
     total = L["vision_ms"] + L["prefill_ms"]
@@ -77,7 +78,8 @@ def bench_md(p: dict) -> list[str]:
     out = []
     if p.get("prefill"):
         out += [f"### Prefill latency per pruning variant ({p['frames']}x{p['res']}, "
-                f"kernels: {p.get('impl')}, vision attention: {p.get('vision_attn', 'loop')})", "",
+                f"kernels: {p.get('impl')}, vision attention: {p.get('vision_attn', 'loop')}, "
+                f"LLM attention: {p.get('llm_attn', 'gqa')})", "",
                 "| Variant | kept / visual tokens | LLM tokens | prefill ms (min-max) | prune ms "
                 "| prefill saving | vision+prefill saving |", "|---|---|---|---|---|---|---|"]
         for r in p["prefill"]:
@@ -101,8 +103,8 @@ def bench_md(p: dict) -> list[str]:
     return out
 
 
-def eval_md(summ: list[dict]) -> list[str]:
-    out = ["### Accuracy vs visual tokens (MVBench, paired with the unpruned full input)", "",
+def eval_md(summ: list[dict], label: str = "") -> list[str]:
+    out = [f"### Accuracy vs visual tokens (MVBench, paired with the unpruned full input){label}", "",
            "| Config | Variant | n | accuracy [95% CI] | change vs full [95% CI] | visual tokens "
            "| prefill ms |", "|---|---|---|---|---|---|---|"]
     for r in summ:
@@ -205,7 +207,7 @@ def build_kernels_report(root: Path) -> str:
     for p in sorted(kd.glob("prune_eval_*.summary.json")):
         summ = _load(p)
         if summ:
-            md += eval_md(summ)
+            md += eval_md(summ, ", LLM attention: repeat-kv" if "repeatkv" in p.name else "")
             f = eval_figure(summ, figs / f"{p.name.replace('.summary.json', '')}.png")
             md += [f"![accuracy vs tokens]({f.relative_to(kd).as_posix()})", ""]
             found = True

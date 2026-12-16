@@ -330,6 +330,11 @@ def _pruned(args, cfg):
 
     b = HFBackend(C.model_id(cfg, args.model), dtype=resolve_dtype(args.dtype),
                   attn_implementation=args.attn)
+    if getattr(args, "llm_attn", "gqa") == "repeat-kv":
+        from . import llm_attn
+
+        log.info("LLM attention: repeat K/V so SDPA can use its fused kernel (%s)",
+                 "patched" if llm_attn.enable() else "nothing to patch in this Transformers")
     if getattr(args, "vision_attn", "loop") == "batched":
         from . import vision_attn
 
@@ -367,9 +372,9 @@ def cmd_breakdown(args, cfg):
     pp = _pruned(args, cfg)
     s = _one_sample(args)
     fb = FrameStore(None).load(s, args.frames, args.res, with_stats=False)
-    tag = f"{args.model}_{args.frames}x{args.res}" + ("_batchedvit" if args.vision_attn == "batched" else "")
+    tag = f"{args.model}_{args.frames}x{args.res}" + _tag(args)
     out = {"model": pp.b.model_id, "frames": args.frames, "res": args.res, "gpu": gpu_name(),
-           "vision_attn": args.vision_attn,
+           "vision_attn": args.vision_attn, "llm_attn": args.llm_attn,
            "env": capture_env()}
     layer = layer_breakdown(pp, s, fb, warmup=args.warmup, repeats=args.repeats, nvtx=args.nvtx)
     out["layer_breakdown"] = layer
@@ -398,6 +403,16 @@ def cmd_breakdown(args, cfg):
     log.info("wrote %s", path)
 
 
+def _tag(args) -> str:
+    """File-name suffix for non-default attention settings."""
+    t = ""
+    if getattr(args, "vision_attn", "loop") == "batched":
+        t += "_batchedvit"
+    if getattr(args, "llm_attn", "gqa") == "repeat-kv":
+        t += "_repeatkv"
+    return t
+
+
 def _variants(specs):
     from .prune import Variant
 
@@ -409,7 +424,7 @@ def cmd_prune_bench(args, cfg):
     from .prune_eval import kernel_microbench, run_prune_bench
 
     out = {"env": capture_env(), "frames": args.frames, "res": args.res,
-           "vision_attn": args.vision_attn}
+           "vision_attn": args.vision_attn, "llm_attn": args.llm_attn}
     if not args.micro_only:
         pp = _pruned(args, cfg)
         s = _one_sample(args)
@@ -429,8 +444,7 @@ def cmd_prune_bench(args, cfg):
         for r in out["microbench"]:
             log.info("%-20s %s", r["impl"], f"{r['median_ms']:.3f} ms, {r['gbytes_per_s']:.0f} GB/s"
                      if "median_ms" in r else r.get("error"))
-    suffix = "_batchedvit" if args.vision_attn == "batched" else ""
-    path = _kernels_dir() / f"prune_bench_{args.model}_{args.frames}x{args.res}{suffix}.json"
+    path = _kernels_dir() / f"prune_bench_{args.model}_{args.frames}x{args.res}{_tag(args)}.json"
     path.write_text(json.dumps(out, indent=1, default=str))
     log.info("wrote %s", path)
 
@@ -447,7 +461,7 @@ def _has_cuda() -> bool:
 def cmd_prune_eval(args, cfg):
     from .prune_eval import parse_configs, run_prune_eval, summarize_prune
 
-    base = _kernels_dir() / f"prune_eval_{args.model}_{args.dataset}_{args.subset}"
+    base = _kernels_dir() / f"prune_eval_{args.model}_{args.dataset}_{args.subset}{_tag(args)}"
     if args.gpus > 1 and args.shard is None:
         _spawn_shards(args, args.gpus)
     else:
@@ -463,7 +477,7 @@ def cmd_prune_eval(args, cfg):
                            store_res=max(r for _, r in configs + baselines))
         out = base.parent / f"{base.name}.shard{args.shard or 0}.jsonl"
         n = run_prune_eval(pp, samples, store, configs, _variants(args.variants), baselines, out,
-                           extra={"impl": pp.impl, "model": args.model})
+                           extra={"impl": pp.impl, "model": args.model, "llm_attn": args.llm_attn})
         log.info("wrote %d rows to %s", n, out)
         if args.shard is not None and args.num_shards > 1:
             return
@@ -607,6 +621,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--repeats", type=int, default=3)
         p.add_argument("--vision-attn", default="loop", choices=["loop", "batched"],
                        help="vision window attention: stock per-window loop, or one batched call")
+        p.add_argument("--llm-attn", default="gqa", choices=["gqa", "repeat-kv"],
+                       help="LLM attention: stock (enable_gqa; math kernel on T4) or repeat K/V "
+                            "so SDPA can use its fused memory-efficient kernel")
 
     sub.add_parser("gpu-check", help="kernels: profilers, Triton codegen and SDPA kernels on this GPU")
 
@@ -641,6 +658,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--attn", default="sdpa")
     p.add_argument("--impl", default="auto", choices=["auto", "torch", "triton"])
     p.add_argument("--vision-attn", default="loop", choices=["loop", "batched"])
+    p.add_argument("--llm-attn", default="gqa", choices=["gqa", "repeat-kv"])
     p.add_argument("--gpus", type=int, default=1)
     p.add_argument("--shard", type=int, default=None)
     p.add_argument("--num-shards", type=int, default=1)

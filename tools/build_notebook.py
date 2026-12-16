@@ -383,6 +383,79 @@ print("download foveate_kernels_results.zip from the Output tab")
     return _notebook(cells)
 
 
+def build_followup() -> dict:
+    """Short follow-up run: the fused-attention fix for T4 prefill (about 30-40 min)."""
+    files = embedded_files()
+    cells = [
+        md("""
+# Foveate GPU kernels, follow-up: fused attention for T4 prefill
+
+The first kernels run showed LLM attention taking 5.6 s of 10.0 s of GPU time at 4,464 visual
+tokens, on fp32 `sgemm` kernels: PyTorch's math SDPA fallback. `--llm-attn repeat-kv` expands
+K/V to every head so the fused memory-efficient kernel can run (see `src/foveate/llm_attn.py`).
+This notebook measures the fix: one breakdown + Nsight capture, prefill latency per pruning
+variant, and a 200-question accuracy check. *GPU T4 x2*, *Internet On*, *Run All*.
+"""),
+        code("""
+MODEL, FRAMES, RES = "3b", 16, 672
+EVAL_LIMIT, TASKS = 200, "lite"
+import os, subprocess, shutil, json, glob
+WORK = "/kaggle/working/foveate" if os.path.isdir("/kaggle") else os.path.abspath("foveate")
+R = "/kaggle/working/foveate_results" if os.path.isdir("/kaggle") else os.path.abspath("foveate_results")
+os.environ["FOVEATE_RESULTS"] = R
+os.environ["FOVEATE_DATA"] = "/tmp/foveate_data"
+os.environ["FOVEATE_CACHE"] = "/tmp/foveate_data/frame_cache"
+os.makedirs(os.environ["FOVEATE_DATA"], exist_ok=True)
+GPUS = max(1, len(subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True).stdout.strip().splitlines()))
+K = f"{R}/kernels"
+os.makedirs(K, exist_ok=True)
+"""),
+        write_files_cell(files),
+        code("""
+!pip install -q -e ".[data,hf]"
+from huggingface_hub import snapshot_download
+snapshot_download("Qwen/Qwen2.5-VL-3B-Instruct")
+"""),
+        md("## 1 · Does SDPA accept GQA on its fused kernel here?"),
+        code("""
+!foveate gpu-check
+print(json.dumps(json.load(open(f"{K}/gpu_check.json")).get("sdpa_gqa"), indent=1))
+"""),
+        md("## 2 · Breakdown with the fix (stock run for comparison, then nsys)"),
+        code("""
+!foveate breakdown --model {MODEL} --frames {FRAMES} --res {RES} --repeats 3
+!foveate breakdown --model {MODEL} --frames {FRAMES} --res {RES} --repeats 3 --llm-attn repeat-kv
+NSYS = shutil.which("nsys") or next(iter(sorted(glob.glob("/usr/local/cuda*/bin/nsys"))), None)
+if NSYS:
+    out = f"{K}/nsys_{MODEL}_{FRAMES}x{RES}_repeatkv"
+    subprocess.run([NSYS, "profile", "-t", "cuda,nvtx", "--force-overwrite", "true", "-o", out,
+                    "foveate", "breakdown", "--model", MODEL, "--frames", str(FRAMES), "--res", str(RES),
+                    "--warmup", "1", "--repeats", "1", "--nvtx", "--llm-attn", "repeat-kv"])
+    for rep in ["cuda_gpu_kern_sum", "nvtx_sum"]:
+        subprocess.run([NSYS, "stats", "--report", rep, "--format", "csv", "--output", f"{out}_{rep}", out + ".nsys-rep"])
+"""),
+        md("## 3 · Prefill latency per pruning variant, with the fix"),
+        code("""
+!foveate prune-bench --model {MODEL} --frames {FRAMES} --res {RES} --llm-attn repeat-kv
+"""),
+        md("## 4 · Accuracy check: the fix must not change answers"),
+        code("""
+!foveate download mvbench --tasks {TASKS}
+!foveate prune-eval --dataset mvbench --pilot --tasks {TASKS} --limit {EVAL_LIMIT} --model {MODEL} --gpus {GPUS} --llm-attn repeat-kv --variants none temporal@0.5 random@0.5 temporal-thr@0.9 --baselines 8x672
+"""),
+        code("""
+!foveate kernels-report > /dev/null
+from IPython.display import Markdown, display
+display(Markdown(open(f"{K}/KERNELS_RESULTS.md").read().split("![")[0][:30000]))
+for f in glob.glob(f"{K}/*.sqlite"):
+    os.remove(f)  # large; the .nsys-rep has the same data
+shutil.make_archive("/kaggle/working/foveate_kernels_followup", "zip", K) if os.path.isdir("/kaggle") else None
+print("download foveate_kernels_followup.zip from the Output tab")
+"""),
+    ]
+    return _notebook(cells)
+
+
 def _notebook(cells: list[dict]) -> dict:
     return {
         "cells": cells,
@@ -397,7 +470,8 @@ def _notebook(cells: list[dict]) -> dict:
 
 
 if __name__ == "__main__":
-    for name, nb in [("foveate_kaggle.ipynb", build()), ("foveate_kernels_kaggle.ipynb", build_kernels())]:
+    for name, nb in [("foveate_kaggle.ipynb", build()), ("foveate_kernels_kaggle.ipynb", build_kernels()),
+                     ("foveate_kernels_followup_kaggle.ipynb", build_followup())]:
         out = ROOT / "notebooks" / name
         out.parent.mkdir(exist_ok=True)
         out.write_text(json.dumps(nb, indent=1))

@@ -217,3 +217,33 @@ def test_batched_vision_attention_matches_loop(tiny):
     assert vision_attn.enable(b.model) == 2  # tiny ViT has 2 blocks
     vision_attn.disable(b.model)
     assert not any(hasattr(m, "_fv_orig") for m in b.model.modules())
+
+
+def test_llm_attention_repeat_kv_same_logits_no_gqa(tiny):
+    _, pp = tiny
+    import transformers.integrations.sdpa_attention as sa
+
+    from foveate import llm_attn
+    from foveate.prune import Variant
+
+    s = load_samples("synthetic", "full")[0]
+    enc = pp.encode(s, FrameStore(None).load(s, 8, 224))
+    seen = []
+    real = sa.torch.nn.functional.scaled_dot_product_attention
+
+    def spy(*a, **k):
+        seen.append(bool(k.get("enable_gqa", False)))
+        return real(*a, **k)
+
+    sa.torch.nn.functional.scaled_dot_product_attention = spy
+    try:
+        base, _ = pp.prefill(enc, Variant())
+        assert any(seen)  # stock path asks SDPA for GQA (math kernel on a T4)
+        seen.clear()
+        with llm_attn.repeat_kv():
+            fixed, _ = pp.prefill(enc, Variant())
+        assert seen and not any(seen)
+    finally:
+        sa.torch.nn.functional.scaled_dot_product_attention = real
+    assert torch.allclose(base, fixed, atol=1e-5)
+    assert not llm_attn._STATE  # restored
