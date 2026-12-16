@@ -447,6 +447,12 @@ def gpu_check() -> dict:
         except Exception as e:  # noqa: BLE001
             sd[name] = f"{type(e).__name__}: {str(e).strip().splitlines()[0][:160] if str(e).strip() else ''}"
     out["sdpa_kernels"] = sd
+    try:
+        from .llm_attn import dispatch_check
+
+        out["sdpa_gqa"] = dispatch_check()
+    except Exception as e:  # noqa: BLE001
+        out["sdpa_gqa"] = f"{type(e).__name__}: {str(e)[:160]}"
     return out
 
 

@@ -16,8 +16,7 @@ encoder took about 2.4 s and LLM prefill about 5.9 s, while CPU preprocessing to
 Everything runs on the Transformers backend. vLLM's Qwen2.5-VL model computes positions from
 `video_grid_thw` inside its own code, so cutting tokens between its vision encoder and its
 prefill would mean forking the model. The notebook `notebooks/foveate_kernels_kaggle.ipynb`
-runs all of it on Kaggle's free T4 x2. No GPU numbers are written in this file: they are in
-`results/kernels/KERNELS_RESULTS.md` once a run exists.
+runs all of it on Kaggle's free T4 x2. Measured results are at the end of this file.
 
 ## Why not a fused preprocessing kernel?
 
@@ -160,6 +159,67 @@ That is why section 2 exists.
 * **Resumable:** rows are appended per question, and finished (question, config, variant)
   triples are skipped on restart. Sharded over both GPUs.
 
+## Results: first T4 run (Kaggle, Dec 15 2026)
+
+Qwen2.5-VL-3B in fp16 on a Tesla T4, with torch 2.11, transformers 5.20.2 and Triton 3.6.
+Files are in [results/kernels_2026-12-15](results/kernels_2026-12-15/), and the full report is
+[KERNELS_RESULTS.md](results/kernels_2026-12-15/KERNELS_RESULTS.md). The breakdown at
+16 x 672 is one timed pass, and the other settings are medians of 3.
+
+**1. LLM attention is the bottleneck, and it runs on the wrong kernel.** At 16 frames x 672 px
+(4,464 visual tokens, synthetic clip), the vision encoder took 2,783 ms and LLM prefill took
+7,230 ms. LLM attention alone took 5,582 ms, which is 56% of vision + prefill GPU time. It
+reached 1.7% of fp16 peak against an analytic fused floor of 94 ms. The LLM MLP ran at 23% of
+peak.
+
+Nsight Systems shows why. LLM attention runs on `volta_sgemm_128x64_tn/nn` (fp32 GEMMs, no
+tensor cores), an fp32 softmax (`cunn_SoftMaxForward<float>`) and fp32 elementwise adds. That
+is PyTorch's math SDPA fallback, which writes the full L x L score matrix in fp32. Its share
+grows with L², which is the superlinear prefill seen in the main profile. The fix
+(`--llm-attn repeat-kv`, `src/foveate/llm_attn.py`) is in the follow-up notebook, and its
+timing is pending.
+
+**2. Batching the vision encoder's window attention did not help.** It measured 0.95x to 1.04x
+across 4 to 16 frames, with output identical to the loop. The stock path does launch about
+18,000 memory-efficient attention kernels per 16 x 672 clip (median 20 µs each), but removing
+the loop did not shorten vision time, so the launch overhead is not the limiting factor. The
+vision encoder runs at 10 to 20% of peak in attention and MLP alike.
+
+**3. Pruning cuts prefill superlinearly.** At 4,464 visual tokens with the Triton kernels:
+
+| Variant | Visual tokens kept | Prefill ms | Prefill saving | Vision + prefill saving |
+|---|---|---|---|---|
+| none | 4,464 | 6,582 | - | - |
+| temporal@0.75 | 3,348 | 3,810 | 42% | 30% |
+| temporal@0.5 | 2,232 | 2,170 | 67% | 48% |
+| temporal@0.25 | 1,116 | 800 | 88% | 63% |
+| random@0.5 | 2,232 | 2,190 | 67% | 48% |
+
+Keeping half the tokens costs a third of the time, which is the L² attention again.
+
+**4. The Triton scorer is 12x faster than eager PyTorch and near the bandwidth limit.** The
+score kernel alone took 0.124 ms against 1.491 ms eager, at 258 GB/s, which is 81% of the T4's
+320 GB/s. The whole pruning step (score, select, gather) took 0.538 ms with Triton, 0.669 ms with
+`torch.compile` and 1.852 ms eager. Either way, under 1 ms against seconds of prefill.
+
+**5. On MVBench, which tokens are kept does not matter.** On 200 questions (fixed seed,
+stratified, lite tasks), MVBench clips at the 16 x 672 budget average 1,856 visual tokens.
+Accuracy is flat within noise from the full input down to 464 tokens:
+
+| Setting | Visual tokens | Accuracy | Change vs full, paired 95% CI |
+|---|---|---|---|
+| 16 x 672, full | 1,856 | 64.5% | - |
+| temporal-thr@0.9 (content-adaptive) | 1,492 | 64.0% | -0.5 [-3.5, +2.5] |
+| temporal@0.5 | 928 | 63.5% | -1.0 [-4.5, +2.5] |
+| random@0.5 | 928 | 66.0% | +1.5 [-1.5, +5.0] |
+| 8 x 672, no pruning | 928 | 65.0% | +0.5 [-4.5, +6.0] |
+| 4 x 672, no pruning | 464 | 64.5% | +0.0 [-5.5, +6.0] |
+
+Temporal pruning, random pruning and fewer frames are indistinguishable at equal token
+budgets. The prefill saving is real, but it comes from a shorter sequence, not from choosing
+better tokens. A benchmark whose answers depend on fine temporal detail would be needed to
+separate the methods.
+
 ## Commands
 
 ```bash
@@ -176,5 +236,7 @@ foveate kernels-report                               # results/kernels/KERNELS_R
   pruned prefill path (keeping everything reproduces the model's logits, positions are
   gathered correctly, the Triton path equals the PyTorch path), batched vision attention
   against the stock loop, the breakdown, the roofline and the report.
-* Needs a GPU run: every timing, the attention sweep on sm75, the nsys capture, and MVBench
-  accuracy under pruning.
+* Measured on a T4 (Dec 15 2026): the breakdown, the nsys capture, pruning latency, the
+  kernel microbenchmark, batched vision attention, and MVBench accuracy under pruning.
+* Not yet measured: the `--llm-attn repeat-kv` fix (follow-up notebook), and the attention
+  sweep at 16 x 672 (skipped in the first run).
