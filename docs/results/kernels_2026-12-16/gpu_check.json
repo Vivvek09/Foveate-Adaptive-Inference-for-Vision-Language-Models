@@ -1,0 +1,35 @@
+{
+ "torch": "2.11.0+cu130",
+ "cuda": "13.0",
+ "gpu": "Tesla T4",
+ "capability": [
+  7,
+  5
+ ],
+ "nvidia-smi": "/opt/bin/nvidia-smi",
+ "nsys": "/usr/local/bin/nsys",
+ "nsys_version": "NVIDIA Nsight Systems version 2025.3.1.0",
+ "ncu": "/usr/local/cuda/bin/ncu",
+ "ncu_version": "Version 2025.3.1.0 (build 36398880) (public-release)",
+ "triton": "3.6.0",
+ "triton_dot_fp16": "ok (max err 0.00e+00)",
+ "triton_prune_kernels": "ok (score max err 1.19e-07, gather exact=True)",
+ "sdpa_kernels": {
+  "math": "ok",
+  "efficient": "ok",
+  "flash": "RuntimeError: No available kernel. Aborting execution.",
+  "cudnn": "RuntimeError: No available kernel. Aborting execution."
+ },
+ "sdpa_gqa": {
+  "gqa_efficient": "RuntimeError: No available kernel. Aborting execution.",
+  "gqa_math": "ok",
+  "default_enable_gqa_ms": 25.50275230407715,
+  "default_repeat_kv_ms": 1.7978880405426025,
+  "shape": {
+   "heads": 16,
+   "kv_heads": 2,
+   "length": 2048,
+   "head_dim": 128
+  }
+ }
+}
